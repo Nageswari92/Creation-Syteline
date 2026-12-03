@@ -1,8 +1,8 @@
+import io
 import os
 import openpyxl
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
-import tkinter as tk
-from tkinter import filedialog, messagebox
+import streamlit as st
 
 
 def is_strict_green(cell):
@@ -82,9 +82,14 @@ def find_bom_sheet_and_headers(wb):
     return target_ws, col_map
 
 
-def create_and_populate_trial(bom_path, output_path):
-    wb_bom_val = openpyxl.load_workbook(bom_path, data_only=True)
-    wb_bom_style = openpyxl.load_workbook(bom_path, data_only=False)
+def last_parent_val(parent, key):
+    return parent.get(key)
+
+
+def create_and_populate_trial(uploaded_bytes):
+    # Load workbook twice from in-memory bytes (one for evaluated values, one for cell fill styles)
+    wb_bom_val = openpyxl.load_workbook(io.BytesIO(uploaded_bytes), data_only=True)
+    wb_bom_style = openpyxl.load_workbook(io.BytesIO(uploaded_bytes), data_only=False)
 
     ws_bom_val, col_map = find_bom_sheet_and_headers(wb_bom_val)
     ws_bom_style = wb_bom_style[ws_bom_val.title]
@@ -254,31 +259,33 @@ def create_and_populate_trial(bom_path, output_path):
         col_letter = openpyxl.utils.get_column_letter(col_idx)
         ws_out.column_dimensions[col_letter].width = width
 
-    wb_out.save(output_path)
-    return len(extracted_rows)
+    output_buffer = io.BytesIO()
+    wb_out.save(output_buffer)
+    output_buffer.seek(0)
+    return output_buffer, len(extracted_rows)
 
 
-def last_parent_val(parent, key):
-    return parent.get(key)
+# --- Streamlit UI ---
+st.set_page_config(page_title="BOM to Syteline Trial Converter", layout="centered")
+st.title("BOM to Syteline Trial Converter")
+st.write("Upload your BOM Excel file (`.xlsx` or `.xlsm`) to extract green-highlighted rows into the Trial template.")
 
+uploaded_file = st.file_uploader("Select BOM Excel File", type=["xlsx", "xlsm"])
 
-if __name__ == "__main__":
-    root = tk.Tk()
-    root.withdraw()
+if uploaded_file is not None:
+    try:
+        with st.spinner("Processing BOM file..."):
+            file_bytes = uploaded_file.getvalue()
+            output_buffer, count = create_and_populate_trial(file_bytes)
+            base_name = os.path.splitext(uploaded_file.name)[0]
+            output_filename = f"{base_name}_trial_output.xlsx"
 
-    bom_file = filedialog.askopenfilename(
-        title="Select BOM Excel File",
-        filetypes=[("Excel Files", "*.xlsx *.xlsm")]
-    )
-
-    if bom_file:
-        try:
-            base_name = os.path.splitext(os.path.basename(bom_file))[0]
-            output_file = os.path.join(os.path.dirname(bom_file), f"{base_name}_trial_output.xlsx")
-            count = create_and_populate_trial(bom_file, output_file)
-            messagebox.showinfo(
-                "Conversion Complete",
-                f"Successfully converted {count} green-highlighted BOM rows.\n\nSaved to:\n{output_file}"
-            )
-        except Exception as e:
-            messagebox.showerror("Conversion Error", f"An error occurred:\n{str(e)}")
+        st.success(f"Successfully converted **{count}** green-highlighted BOM rows.")
+        st.download_button(
+            label="Download Trial Output Excel",
+            data=output_buffer,
+            file_name=output_filename,
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        )
+    except Exception as e:
+        st.error(f"An error occurred: {str(e)}")
