@@ -1,250 +1,284 @@
-import streamlit as st
-import pandas as pd
+import os
 import openpyxl
-from openpyxl.styles import PatternFill, Font
-from openpyxl.styles.colors import COLOR_INDEX
-from openpyxl.worksheet.formula import ArrayFormula
-from copy import copy
-from io import BytesIO
-import xml.etree.ElementTree as ET
-import xlrd
-import re
-
-st.set_page_config(page_title="BOM to Trial Template Filler", layout="wide")
-st.title("BOM to Trial Template Auto-Filler")
+from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+import tkinter as tk
+from tkinter import filedialog, messagebox
 
 
-def clean_header(text):
-    return re.sub(r"\s+", " ", str(text)).strip().lower() if text is not None else ""
+def is_strict_green(cell):
+    """Returns True ONLY if the cell has the exact Green RGB fill (e.g., #92D050). Rejects Theme 9 (Pink/Peach) and all other colors."""
+    fill = cell.fill
+    if not fill or fill.fill_type != 'solid':
+        return False
+
+    fg = fill.fgColor
+    if fg is None:
+        return False
+
+    # Check ONLY explicit RGB hex codes (do NOT match theme=9, which Excel uses for pink/peach consigned rows)
+    if fg.type == 'rgb' and fg.rgb:
+        rgb = str(fg.rgb).upper()
+        if rgb == '00000000' or len(rgb) < 6:
+            return False
+
+        exact_greens = {
+            'FF92D050', '0092D050',  # Luminovo / BOM Light Green
+            'FF00B050', '0000B050',  # Standard Green
+            'FFA9D08E', '00A9D08E',  # Light Green shade
+            'FFC6EFCE', '00C6EFCE',  # Good (Light Green)
+            'FFE2EFDA', '00E2EFDA',  # Soft Green shade
+            'FF548235', '00548235',  # Dark Green
+            'FF70AD47', '0070AD47'   # Medium Green
+        }
+        if rgb in exact_greens:
+            return True
+
+        # Strict RGB check: Green channel must strongly dominate both Red and Blue
+        hex_part = rgb[-6:]
+        r = int(hex_part[0:2], 16)
+        g = int(hex_part[2:4], 16)
+        b = int(hex_part[4:6], 16)
+        if g > r + 40 and g > b + 40:
+            return True
+
+    return False
 
 
-def rgb_to_hex(rgb):
-    return "{:02X}{:02X}{:02X}".format(*rgb) if rgb and len(rgb) == 3 else None
+def find_bom_sheet_and_headers(wb):
+    """Finds the BOM sheet and maps column indices dynamically from Row 8 headers."""
+    target_ws = wb['VSE_BOM'] if 'VSE_BOM' in wb.sheetnames else wb.active
+
+    header_row = 8
+    col_map = {}
+    for c in range(1, target_ws.max_column + 1):
+        val = str(target_ws.cell(header_row, c).value or '').strip().lower()
+        if val == 'seq':
+            col_map['seq'] = c
+        elif val == 'vse item':
+            col_map['vse_item'] = c
+        elif val == 'cust item':
+            col_map['cust_item'] = c
+        elif val == 'description':
+            col_map['desc'] = c
+        elif 'reference' in val:
+            col_map['ref_des'] = c
+        elif val == 'manufacturer':
+            col_map['mfr'] = c
+        elif val == 'manufacturer p/n':
+            col_map['mpn'] = c
+        elif val == 'manufacturer id':
+            col_map['mfr_id'] = c
+        elif 'planner' in val:
+            col_map['planner'] = c
+        elif val == 'source':
+            col_map['source'] = c
+        elif 'vendor id' in val:
+            col_map['vendor_id'] = c
+        elif 'leadtime' in val:
+            col_map['leadtime'] = c
+        elif val == 'unit cost' and 'unit_cost' not in col_map:
+            col_map['unit_cost'] = c
+
+    return target_ws, col_map
 
 
-def apply_tint(hex_color, tint):
-    if not hex_color or len(hex_color) != 6 or not tint:
-        return hex_color
-    r, g, b = int(hex_color[0:2], 16), int(hex_color[2:4], 16), int(hex_color[4:6], 16)
-    if tint < 0:
-        r, g, b = int(r * (1 + tint)), int(g * (1 + tint)), int(b * (1 + tint))
-    else:
-        r = int(r + (255 - r) * tint)
-        g = int(g + (255 - g) * tint)
-        b = int(b + (255 - b) * tint)
-    return "{:02X}{:02X}{:02X}".format(max(0, min(255, r)), max(0, min(255, g)), max(0, min(255, b)))
+def create_and_populate_trial(bom_path, output_path):
+    wb_bom_val = openpyxl.load_workbook(bom_path, data_only=True)
+    wb_bom_style = openpyxl.load_workbook(bom_path, data_only=False)
 
+    ws_bom_val, col_map = find_bom_sheet_and_headers(wb_bom_val)
+    ws_bom_style = wb_bom_style[ws_bom_val.title]
 
-def get_xlsx_theme_colors(wb):
-    theme_colors = [
-        "FFFFFF", "000000", "E7E6E6", "44546A", "4472C4",
-        "ED7D31", "A5A5A5", "FFC000", "5B9BD5", "70AD47",
-    ]
-    try:
-        if wb.loaded_theme:
-            root = ET.fromstring(wb.loaded_theme)
-            ns = {"a": "http://schemas.openxmlformats.org/drawingml/2006/main"}
-            clr_scheme = root.find(".//a:clrScheme", ns)
-            if clr_scheme is not None:
-                order = ["lt1", "dk1", "lt2", "dk2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6"]
-                extracted = []
-                for tag in order:
-                    node = clr_scheme.find(f"a:{tag}", ns)
-                    if node is not None:
-                        srgb = node.find("a:srgbClr", ns)
-                        sysclr = node.find("a:sysClr", ns)
-                        if srgb is not None and "val" in srgb.attrib:
-                            extracted.append(srgb.attrib["val"].upper())
-                        elif sysclr is not None and "lastClr" in sysclr.attrib:
-                            extracted.append(sysclr.attrib["lastClr"].upper())
-                if len(extracted) == 10:
-                    theme_colors = extracted
-    except Exception:
-        pass
-    return theme_colors
+    if 'vse_item' not in col_map:
+        raise ValueError("Could not find 'VSE Item' column in Row 8 of the BOM sheet.")
 
+    customer_id = ws_bom_val['D6'].value
+    vse_col = col_map['vse_item']
+    mfr_col = col_map.get('mfr')
+    mpn_col = col_map.get('mpn')
 
-def resolve_openpyxl_color(color_obj, theme_colors, is_bg=True):
-    if not color_obj:
-        return None
-    ctype = getattr(color_obj, "type", None)
-    if ctype == "rgb":
-        rgb = str(color_obj.rgb)
-        if len(rgb) == 8:
-            alpha, hex_val = rgb[:2], rgb[2:].upper()
-            if alpha == "00" and hex_val == "000000":
-                return None
-            if is_bg and hex_val == "FFFFFF":
-                return None
-            if not is_bg and hex_val == "000000":
-                return None
-            return hex_val
-    elif ctype == "theme":
-        idx = color_obj.theme
-        if 0 <= idx < len(theme_colors):
-            final_hex = apply_tint(theme_colors[idx], getattr(color_obj, "tint", 0.0))
-            if is_bg and final_hex == "FFFFFF":
-                return None
-            if not is_bg and final_hex == "000000":
-                return None
-            return final_hex
-    elif ctype == "indexed":
-        idx = color_obj.indexed
-        if 0 <= idx < len(COLOR_INDEX):
-            rgb = COLOR_INDEX[idx]
-            hex_val = rgb[2:].upper() if len(rgb) == 8 else rgb.upper()
-            if is_bg and hex_val in ("FFFFFF", "000000"):
-                return None
-            if not is_bg and hex_val == "000000":
-                return None
-            return hex_val
-    return None
+    extracted_rows = []
+    last_green_parent = None
 
+    for r in range(9, ws_bom_val.max_row + 1):
+        vse_is_green = is_strict_green(ws_bom_style.cell(r, vse_col))
+        mfr_is_green = is_strict_green(ws_bom_style.cell(r, mfr_col)) if mfr_col else vse_is_green
+        mpn_is_green = is_strict_green(ws_bom_style.cell(r, mpn_col)) if mpn_col else vse_is_green
 
-def get_cell_style(wb, sh, r, c, is_xls, theme_colors=None):
-    bg_hex, font_hex = None, None
-    try:
-        if is_xls:
-            xf = wb.xf_list[sh.cell_xf_index(r, c)]
-            if xf.background.fill_pattern != 0:
-                bg_idx = xf.background.pattern_colour_index
-                b_col = rgb_to_hex(wb.colour_map.get(bg_idx))
-                if b_col and b_col != "FFFFFF" and bg_idx not in (64, 65):
-                    bg_hex = b_col
-            font = wb.font_list[xf.font_index]
-            f_col = rgb_to_hex(wb.colour_map.get(font.colour_index))
-            if f_col and f_col != "000000" and font.colour_index not in (32767, 8, 64):
-                font_hex = f_col
-        else:
-            cell = sh.cell(row=r + 1, column=c + 1)
-            if cell.fill and cell.fill.fill_type not in (None, "none"):
-                bg_hex = resolve_openpyxl_color(cell.fill.start_color, theme_colors, is_bg=True)
-            if cell.font and cell.font.color:
-                font_hex = resolve_openpyxl_color(cell.font.color, theme_colors, is_bg=False)
-    except Exception:
-        pass
-    return bg_hex, font_hex
-
-
-def get_row_styles_map(wb, sh, r, cmap, is_xls, theme_colors=None):
-    cell_styles = {}
-    for key, col_idx in cmap.items():
-        bg, fg = get_cell_style(wb, sh, r, col_idx, is_xls, theme_colors)
-        cell_styles[key] = (bg, fg)
-    cell_styles["_row_default"] = (None, None)
-    return cell_styles
-
-
-def clean_numeric(val):
-    if val is None or pd.isna(val):
-        return ""
-    if isinstance(val, (int, float)):
-        return "" if val == 0 else float(val)
-    s = str(val).replace("$", "").replace("₹", "").replace(",", "").strip()
-    if not s or s == "0":
-        return ""
-    try:
-        num = float(s)
-        return "" if num == 0 else num
-    except ValueError:
-        return s
-
-
-def extract_bom_data(bom_file):
-    fb = bom_file.getvalue()
-    is_xls = bom_file.name.lower().endswith(".xls")
-    xls_pd = pd.ExcelFile(BytesIO(fb))
-    sname = next((s for s in xls_pd.sheet_names if "vse_bom" in s.lower() or "bom" in s.lower()), xls_pd.sheet_names[0])
-    df = pd.read_excel(xls_pd, sheet_name=sname, header=None)
-
-    theme_colors = None
-    if is_xls:
-        wb_fmt = xlrd.open_workbook(file_contents=fb, formatting_info=True)
-        sh_fmt = wb_fmt.sheet_by_name(sname)
-    else:
-        wb_fmt = openpyxl.load_workbook(BytesIO(fb), data_only=True)
-        sh_fmt = wb_fmt[sname]
-        theme_colors = get_xlsx_theme_colors(wb_fmt)
-
-    meta = {"customer_id": "", "ship_site": ""}
-    hdr_idx = None
-    for r in range(min(20, len(df))):
-        rvals = [clean_header(v) for v in df.iloc[r]]
-        for c, val in enumerate(rvals):
-            for key, label in [("customer_id", "customer id"), ("ship_site", "ship site")]:
-                if label in val:
-                    for off in range(1, 4):
-                        if c + off < len(df.columns) and pd.notna(df.iloc[r, c + off]):
-                            meta[key] = str(df.iloc[r, c + off]).strip()
-                            break
-        if any("vse item" in v for v in rvals) and any("manufacturer" in v for v in rvals):
-            hdr_idx = r
-            break
-
-    if hdr_idx is None:
-        raise ValueError("Could not find 'VSE Item' and 'Manufacturer' headers in the BOM file.")
-
-    bh = [clean_header(v) for v in df.iloc[hdr_idx]]
-    cmap = {}
-    rules = [
-        ("lvl", lambda h: h == "lvl"),
-        ("vse_item", lambda h: h == "vse item"),
-        ("cust_item", lambda h: h == "cust item"),
-        ("description", lambda h: h == "description"),
-        ("manufacturer", lambda h: h == "manufacturer"),
-        ("mpn", lambda h: "manufacturer p/n" in h or "mpn" in h),
-        ("mfg_id", lambda h: "manufacturer id" in h),
-        ("planner", lambda h: "planner" in h),
-        ("vendor_id", lambda h: "vendor id" in h),
-        ("unit_cost", lambda h: "unit cost" in h),
-    ]
-    for idx, h in enumerate(bh):
-        for k, fn in rules:
-            if k not in cmap and fn(h):
-                cmap[k] = idx
-
-    last_row = hdr_idx
-    for r in range(hdr_idx + 1, len(df)):
-        if any(pd.notna(df.iloc[r, cmap[k]]) and str(df.iloc[r, cmap[k]]).strip() != "" for k in ["lvl", "vse_item", "manufacturer", "mpn"] if k in cmap):
-            last_row = r
-
-    records, parent = [], {}
-    for r in range(hdr_idx + 1, last_row + 1):
-        row = df.iloc[r]
-
-        def val(k):
-            if k in cmap and pd.notna(row[cmap[k]]):
-                s = str(row[cmap[k]]).strip()
-                return "" if (s == "0" and k == "vendor_id") else s
-            return ""
-
-        lvl, vse, mfg, mpn = val("lvl"), val("vse_item"), val("manufacturer"), val("mpn")
-        styles_map = get_row_styles_map(wb_fmt, sh_fmt, r, cmap, is_xls, theme_colors)
-
-        if not lvl and not vse and not mfg and not mpn:
-            parent = {}
-            records.append({"_styles": styles_map})
+        # STRICT RULE: Only true RGB Green rows are accepted; pink/peach/uncolored rows are skipped
+        if not (vse_is_green and mfr_is_green and mpn_is_green):
+            if ws_bom_val.cell(r, vse_col).value is not None or (
+                'seq' in col_map and ws_bom_val.cell(r, col_map['seq']).value is not None
+            ):
+                last_green_parent = None
             continue
 
-        if lvl or vse:
-            rc = clean_numeric(row[cmap["unit_cost"]]) if "unit_cost" in cmap else ""
-            parent = {
-                "vse item": vse,
-                "cust item": val("cust_item"),
-                "description": val("description"),
-                "planner codes": val("planner"),
-                "vendor id": val("vendor_id"),
-                "unit cost": rc,
-            }
+        def get_val(key):
+            c = col_map.get(key)
+            return ws_bom_val.cell(r, c).value if c else None
 
-        has_part = bool(vse or mpn or mfg)
-        records.append({
-            "manufacturer id": val("mfg_id"),
-            "manufacturer p/n": mpn,
-            "manufatures": mfg,
-            "manufacturer": mfg,
-            "vse item": parent.get("vse item", ""),
-            "description": parent.get("description", ""),
-            "unit cost": parent.get("unit cost", ""),
-            "planner codes": parent.get("planner codes", ""),
-            "customer id
+        seq = str(get_val('seq') or '').strip()
+        raw_vse_item = get_val('vse_item')
+        cust_item = get_val('cust_item')
+        desc = get_val('desc')
+        ref_des = str(get_val('ref_des') or '').strip()
+        mfr = get_val('mfr')
+        mpn = get_val('mpn')
+        mfr_id = get_val('mfr_id')
+        planner_code = get_val('planner')
+        source = get_val('source')
+        vendor_id = get_val('vendor_id')
+        leadtime = get_val('leadtime')
+        unit_cost = get_val('unit_cost')
+
+        if seq == '0000' or ref_des == 'reference_doc_only':
+            last_green_parent = None
+            continue
+
+        vse_item_str = str(raw_vse_item).strip() if raw_vse_item is not None else ''
+
+        if vse_item_str:
+            if (not planner_code or str(planner_code).strip() == '') and desc and 'PCB' in str(desc).upper():
+                planner_code = 'PCB'
+
+            current_item = {
+                'mfr_id': mfr_id,
+                'mpn': mpn,
+                'mfr': mfr,
+                'vse_item': vse_item_str,
+                'desc': desc,
+                'unit_cost': unit_cost,
+                'planner_code': planner_code if planner_code is not None else '',
+                'customer_id': customer_id,
+                'cust_item': cust_item,
+                'vendor_id': vendor_id if vendor_id is not None else '',
+                'leadtime': str(leadtime) if leadtime is not None else '',
+                'source': source
+            }
+            last_green_parent = current_item
+            extracted_rows.append(current_item)
+
+        elif last_green_parent is not None and (mfr or mpn or mfr_id):
+            alt_planner = planner_code if (planner_code is not None and str(planner_code).strip() != '') else last_green_parent['planner_code']
+            alt_item = {
+                'mfr_id': mfr_id,
+                'mpn': mpn,
+                'mfr': mfr,
+                'vse_item': last_green_parent['vse_item'],
+                'desc': desc if desc is not None else last_parent_val(last_green_parent, 'desc'),
+                'unit_cost': unit_cost if unit_cost is not None else last_green_parent['unit_cost'],
+                'planner_code': alt_planner,
+                'customer_id': customer_id,
+                'cust_item': cust_item if cust_item is not None else last_green_parent['cust_item'],
+                'vendor_id': vendor_id if vendor_id is not None else last_green_parent['vendor_id'],
+                'leadtime': str(leadtime) if leadtime is not None else last_green_parent['leadtime'],
+                'source': source if source is not None else last_green_parent['source']
+            }
+            extracted_rows.append(alt_item)
+
+    # Create output workbook
+    wb_out = openpyxl.Workbook()
+    ws_out = wb_out.active
+    ws_out.title = "Sheet1"
+
+    headers = [
+        'Manufacturer ID', 'Manufacturer P/N', 'Manufacturer', 'Manufacturer P/N',
+        'Main', 'VSE Item', 'Description', 'Unit Cost', 'ABC Code', 'Planning',
+        'Planner Codes', 'Shring Factor ', 'Fixed', 'VSE', 'VSE Item', None,
+        'Stock Location', 'Item Cost', 'Unit Cost', 'Customer Contract',
+        'Customer ID', 'Cust Item', 'Item mfgr', 'Manufacturer ID',
+        'Manufacturer P/N', '\nVENDOR ID \nPricing From', 'Leadtime (in days)', 'SOURCE'
+    ]
+
+    header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+    header_fill = PatternFill(start_color="2F5597", end_color="2F5597", fill_type="solid")
+    light_blue_fill = PatternFill(start_color="E8F1FA", end_color="E8F1FA", fill_type="solid")
+    white_fill = PatternFill(start_color="FFFFFF", end_color="FFFFFF", fill_type="solid")
+    data_font = Font(name="Calibri", size=11, color="000000")
+    thin_side = Side(border_style="thin", color="BFCDDB")
+    cell_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+
+    for col_idx, text in enumerate(headers, start=1):
+        cell = ws_out.cell(1, col_idx, text)
+        cell.font = header_font
+        cell.fill = header_fill
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        cell.border = cell_border
+    ws_out.row_dimensions[1].height = 32
+    ws_out.freeze_panes = "A2"
+
+    for idx, item in enumerate(extracted_rows):
+        row_num = idx + 2
+
+        ws_out.cell(row_num, 1, item['mfr_id'])
+        ws_out.cell(row_num, 2, item['mpn'])
+        ws_out.cell(row_num, 3, item['mfr'])
+        ws_out.cell(row_num, 4, item['mpn'])
+        ws_out.cell(row_num, 6, item['vse_item'])
+        ws_out.cell(row_num, 7, item['desc'])
+        ws_out.cell(row_num, 8, item['unit_cost'])
+
+        ws_out.cell(row_num, 9, f'=IF(H{row_num}="", "", IF(H{row_num}>25, "A", IF(H{row_num}>=5, "B", "C")))')
+        ws_out.cell(row_num, 11, item['planner_code'])
+        ws_out.cell(row_num, 12, f'=IF(OR(H{row_num}="", H{row_num}=0), 0, IF(H{row_num}<=1, 0.01, IF(H{row_num}<=2, 0.02, 0)))')
+        ws_out.cell(row_num, 13, f'=IF(AA{row_num}="In stock", 20, IF(AA{row_num}="", "", AA{row_num}))')
+        ws_out.cell(row_num, 15, item['vse_item'])
+        ws_out.cell(row_num, 16, f'="V:\\parts\\" & LEFT(O{row_num}, FIND("-", O{row_num})-1) & "\\" & O{row_num}')
+
+        ws_out.cell(row_num, 19, item['unit_cost'])
+        ws_out.cell(row_num, 21, item['customer_id'])
+        ws_out.cell(row_num, 22, item['cust_item'])
+        ws_out.cell(row_num, 24, item['mfr_id'])
+        ws_out.cell(row_num, 25, item['mpn'])
+        ws_out.cell(row_num, 26, item['vendor_id'])
+        ws_out.cell(row_num, 27, item['leadtime'])
+        ws_out.cell(row_num, 28, item['source'])
+
+        row_fill = light_blue_fill if row_num % 2 == 0 else white_fill
+        ws_out.row_dimensions[row_num].height = 22
+
+        for c in range(1, 29):
+            cell = ws_out.cell(row_num, c)
+            cell.font = data_font
+            cell.fill = row_fill
+            cell.border = cell_border
+            cell.alignment = Alignment(vertical="center")
+
+    col_widths = {
+        1: 16, 2: 24, 3: 24, 4: 24, 5: 10, 6: 14, 7: 42, 8: 12,
+        9: 12, 10: 12, 11: 15, 12: 14, 13: 10, 14: 10, 15: 14, 16: 28,
+        17: 16, 18: 12, 19: 12, 20: 18, 21: 14, 22: 16, 23: 14, 24: 16,
+        25: 24, 26: 16, 27: 18, 28: 20
+    }
+    for col_idx, width in col_widths.items():
+        col_letter = openpyxl.utils.get_column_letter(col_idx)
+        ws_out.column_dimensions[col_letter].width = width
+
+    wb_out.save(output_path)
+    return len(extracted_rows)
+
+
+def last_parent_val(parent, key):
+    return parent.get(key)
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    root.withdraw()
+
+    bom_file = filedialog.askopenfilename(
+        title="Select BOM Excel File",
+        filetypes=[("Excel Files", "*.xlsx *.xlsm")]
+    )
+
+    if bom_file:
+        try:
+            base_name = os.path.splitext(os.path.basename(bom_file))[0]
+            output_file = os.path.join(os.path.dirname(bom_file), f"{base_name}_trial_output.xlsx")
+            count = create_and_populate_trial(bom_file, output_file)
+            messagebox.showinfo(
+                "Conversion Complete",
+                f"Successfully converted {count} green-highlighted BOM rows.\n\nSaved to:\n{output_file}"
+            )
+        except Exception as e:
+            messagebox.showerror("Conversion Error", f"An error occurred:\n{str(e)}")
